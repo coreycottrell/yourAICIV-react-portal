@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { apiGet, apiPost } from '../../api/client'
 import { fireFirstBoot } from '../../api/evolution'
 import { SUPPORT_URL, SUPPORT_LABEL } from '../../utils/brand'
+import { RECONNECT_CLAUDE_EVENT, RECONNECT_DONE_EVENT } from './claudeReconnect'
 import './ClaudeAuthFlow.css'
 
 interface AuthStatusResponse {
@@ -15,6 +16,10 @@ interface AuthStatusResponse {
   live_session?: boolean
   /** 'helper': this CIV signs in in a separate window; its AI is never touched. */
   signin_mode?: 'helper'
+  /** The credential can renew itself (t3775). */
+  refreshable?: boolean
+  /** Signed out, or signed in on a credential that cannot renew itself (t3775). */
+  reconnect_needed?: boolean
 }
 
 interface StartResponse {
@@ -60,6 +65,11 @@ export function ClaudeAuthFlow() {
   const [helperMode, setHelperMode] = useState(false)
   const [live, setLive] = useState(false)
   const [closed, setClosed] = useState(false)
+  // Opened by the Reconnect Claude button while signed in on a credential that
+  // cannot renew itself (t3775): the status poll must wait for reconnect_needed
+  // to clear, because the old token still reads as signed in until it expires.
+  const [reconnect, setReconnect] = useState(false)
+  const reconnectRef = useRef(false)
 
   const urlPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const statusPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -85,7 +95,7 @@ export function ClaudeAuthFlow() {
     let cancelled = false
     apiGet<AuthStatusResponse>('/api/auth/status')
       .then(res => {
-        if (cancelled) return
+        if (cancelled || reconnectRef.current) return
         if (res.authenticated) {
           setAuthenticated(true)
         } else {
@@ -100,6 +110,24 @@ export function ClaudeAuthFlow() {
     return () => { cancelled = true }
   }, [])
 
+  // The Reconnect Claude button asks for this dialog (t3775). It signs nothing
+  // out and moves no files; the server decides the sign-in path at the click.
+  useEffect(() => {
+    const open = () => {
+      clearPolls()
+      reconnectRef.current = true
+      setReconnect(true)
+      setError(null)
+      setCode('')
+      setAuthUrl(null)
+      setClosed(false)
+      setAuthenticated(false)
+      setStep('idle')
+    }
+    window.addEventListener(RECONNECT_CLAUDE_EVENT, open)
+    return () => window.removeEventListener(RECONNECT_CLAUDE_EVENT, open)
+  }, [clearPolls])
+
   const handleStart = useCallback(async () => {
     setError(null)
     setStep('starting')
@@ -107,7 +135,8 @@ export function ClaudeAuthFlow() {
       // Check again at the click: the page may have loaded before an AI started.
       try {
         const now = await apiGet<AuthStatusResponse>('/api/auth/status')
-        if (now.authenticated) {
+        // Opened by Reconnect Claude: signed in is the point, not a reason to stop.
+        if (now.authenticated && !reconnect) {
           setAuthenticated(true)
           return
         }
@@ -153,7 +182,7 @@ export function ClaudeAuthFlow() {
       setError(err instanceof Error ? err.message : 'Failed to start authentication')
       setStep('idle')
     }
-  }, [])
+  }, [reconnect])
 
   const handleSubmitCode = useCallback(async () => {
     if (!code.trim()) return
@@ -176,12 +205,22 @@ export function ClaudeAuthFlow() {
       if (res.injected) {
         const helper = helperMode || res.mode === 'helper'
         const noAi = helper && res.ai_running === false
+        const done = () => {
+          setAuthenticated(true)
+          window.dispatchEvent(new CustomEvent(RECONNECT_DONE_EVENT))
+        }
+        if (reconnect && res.mode === 'helper' && res.result === 'signed_in') {
+          // The server saw the sign-in file rewritten: authoritative.
+          if (noAi) { setStep('success'); return }
+          done()
+          return
+        }
         setStep('verifying')
         // Poll auth status
         statusPollRef.current = setInterval(async () => {
           try {
             const statusRes = await apiGet<AuthStatusResponse>('/api/auth/status')
-            if (statusRes.authenticated) {
+            if (statusRes.authenticated && (!reconnect || statusRes.reconnect_needed === false)) {
               if (statusPollRef.current) {
                 clearInterval(statusPollRef.current)
                 statusPollRef.current = null
@@ -190,13 +229,13 @@ export function ClaudeAuthFlow() {
               // Do NOT wait for evolution to complete (takes 10+ min).
               // Human watches evolution in terminal/chat.
               // The server fires it only for a newborn (t3383).
-              fireFirstBoot().catch(() => {})
+              if (!reconnect) fireFirstBoot().catch(() => {})
               if (noAi) {
                 // Signed in, but no AI was running to pick it up: say so.
                 setStep('success')
                 return
               }
-              setAuthenticated(true)
+              done()
             }
           } catch {
             // Keep polling on transient errors
@@ -207,7 +246,7 @@ export function ClaudeAuthFlow() {
       setError(err instanceof Error ? err.message : 'Failed to submit code')
       setStep('url-ready')
     }
-  }, [code, helperMode])
+  }, [code, helperMode, reconnect])
 
   const handleClose = useCallback(() => {
     clearPolls()
@@ -242,12 +281,14 @@ export function ClaudeAuthFlow() {
         ) : (
           <>
             <div className="claude-auth-icon">{'\uD83D\uDD10'}</div>
-            {helperMode ? (
+            {helperMode || reconnect ? (
               <>
                 <div className="claude-auth-title">Reconnect Claude</div>
                 <div className="claude-auth-desc">
-                  Your AI's Claude sign-in has expired or could not be confirmed. You can sign in
-                  again here. {live ? 'Your AI keeps running while you do; nothing is interrupted.' : 'Nothing on your AI is changed or restarted.'}
+                  {reconnect
+                    ? "Sign your AI in to Claude again so it keeps working. "
+                    : "Your AI's Claude sign-in has expired or could not be confirmed. You can sign in again here. "}
+                  {live ? 'Your AI keeps running while you do; nothing is interrupted.' : 'Nothing on your AI is changed or restarted.'}
                 </div>
                 <div className="claude-auth-note">
                   You'll be redirected to claude.ai to authorize. If your AI is answering you
@@ -268,7 +309,7 @@ export function ClaudeAuthFlow() {
 
             {step === 'idle' && (
               <button className="claude-auth-btn" onClick={handleStart}>
-                {helperMode ? 'Sign in' : 'Authenticate Now'}
+                {helperMode || reconnect ? 'Sign in' : 'Authenticate Now'}
               </button>
             )}
 

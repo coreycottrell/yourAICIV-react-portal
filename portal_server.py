@@ -2982,7 +2982,42 @@ async def _signin_helper_submit_code(code: str) -> dict:
                 "ai_running": ai is None or len(ai) > 0}
 
 
+def _credentials_refreshable_sync() -> bool:
+    """True only when the credentials file holds a non-empty refresh token.
+
+    A credential with no refresh token works until its access token expires and
+    then needs a person to sign in again, so the page flags it before it dies
+    (t3764 / t3775: dispatch-yash had an empty refresh token). Never raises and
+    never returns a secret.
+    """
+    try:
+        creds = json.loads(CREDENTIALS_FILE.read_text())
+        oauth = (creds.get("claudeAiOauth") or {}) if isinstance(creds, dict) else {}
+        rt = oauth.get("refreshToken")
+        return isinstance(rt, str) and bool(rt.strip())
+    except Exception:
+        return False
+
+
 async def _claude_auth_status_payload() -> dict:
+    """Honest status plus the Reconnect signal (t3775).
+
+    `refreshable`: the credential can renew itself. `reconnect_needed`: the owner
+    should be offered Reconnect Claude now, because Claude is signed out OR is
+    signed in on a credential that cannot renew itself. A managed engine never
+    needs a Claude sign-in, so its payload is returned exactly as before.
+    """
+    payload = await _claude_auth_status_core()
+    if payload.get("managed"):
+        return payload  # unchanged: no reconnect fields, the UI treats managed as "never"
+    loop = asyncio.get_event_loop()
+    refreshable = await loop.run_in_executor(None, _credentials_refreshable_sync)
+    payload["refreshable"] = refreshable
+    payload["reconnect_needed"] = (not payload.get("authenticated")) or (not refreshable)
+    return payload
+
+
+async def _claude_auth_status_core() -> dict:
     """Honest Claude sign-in status.
 
     Signed in when the access token is unexpired; or when it has expired, a
