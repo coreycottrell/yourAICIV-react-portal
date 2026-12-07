@@ -1048,6 +1048,94 @@ async def api_chat_history(request: Request) -> JSONResponse:
     return JSONResponse({"messages": messages, "count": len(messages), "timestamp": int(time.time())})
 
 
+# ---------------------------------------------------------------------------
+# LONG TEXT INTO THE tmux PANE (ticket 4934)
+#
+# `tmux send-keys -l TEXT` puts the whole text into ONE command argument, and tmux
+# refuses a command over about 16.3 KB ("command too long", exit 1). api_chat_send
+# used it for the owner's message, so a long paste (course notes, a document) failed,
+# the portal answered HTTP 500 and the AI never saw the message, while the owner's own
+# bubble stayed in the chat as if it had been sent (arsenal-art, 8 pastes of 30-59 KB).
+#
+# _tmux_type_text() keeps the old path for short text (same bytes as before) and sends
+# anything longer through a tmux paste buffer: load-buffer reads the text from stdin and
+# paste-buffer -p (bracketed paste) types it, so there is no argument limit and newlines
+# stay inside the message instead of acting as Enter. Failures are RETURNED, never hidden.
+# ---------------------------------------------------------------------------
+_TMUX_ARG_SAFE_BYTES = 8000   # half the real limit: margin for the command line itself
+
+
+def _clean_inject_text(text) -> str:
+    """Browser JS can hand over lone surrogates (emoji halves); make the text encodable."""
+    return str(text).encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
+
+
+async def _tmux_run_checked(args, input_bytes=None, timeout=10):
+    """Run `tmux ARGS...` and report the truth. Returns (ok: bool, detail: str). Never raises."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "tmux", *args,
+            stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(input_bytes), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            return False, f"tmux {args[0]} timed out after {timeout}s"
+        if proc.returncode != 0:
+            msg = (err or b"").decode("utf-8", errors="replace").strip()[:200]
+            return False, f"tmux {args[0]} failed (exit {proc.returncode}): {msg or 'no message'}"
+        return True, ""
+    except Exception as exc:  # tmux missing, fork failure, ...
+        return False, f"tmux {args[0]} could not run: {exc}"
+
+
+async def _tmux_type_text(target: str, text: str, leading_newline: bool = False):
+    """Type `text` into the tmux pane/session `target` WITHOUT pressing Enter.
+
+    Any length. Returns (ok, detail). leading_newline=True keeps the old short-text
+    behaviour of starting with a newline (clears a partly typed line); long text is
+    pasted after a C-u instead, because a newline inside a paste is just a new line.
+    """
+    clean = _clean_inject_text(text)
+    data = clean.encode("utf-8")
+    if len(data) <= _TMUX_ARG_SAFE_BYTES:
+        return await _tmux_run_checked(
+            ["send-keys", "-t", target, "-l", "--", ("\n" + clean) if leading_newline else clean])
+    buf = "portal_" + secrets.token_hex(8)
+    ok, detail = await _tmux_run_checked(["load-buffer", "-b", buf, "-"], input_bytes=data)
+    if not ok:
+        return False, detail
+    if leading_newline:
+        await _tmux_run_checked(["send-keys", "-t", target, "C-u"], timeout=5)
+    ok, detail = await _tmux_run_checked(["paste-buffer", "-p", "-d", "-b", buf, "-t", target])
+    if not ok:
+        await _tmux_run_checked(["delete-buffer", "-b", buf], timeout=3)
+        return False, detail
+    return True, ""
+
+
+async def _deliver_owner_chat_text(session: str, text: str):
+    """Type the owner's message into the session and press Enter. Returns (ok, detail)."""
+    size = len(_clean_inject_text(text).encode("utf-8"))
+    ok, detail = await _tmux_type_text(session, text, leading_newline=True)
+    if not ok:
+        return False, detail
+    if size > _TMUX_ARG_SAFE_BYTES:
+        # Claude Code drops an Enter that lands while it is still taking in a big paste.
+        await asyncio.sleep(min(3.0, 0.4 + size / 50000.0))
+    ok, detail = await _tmux_run_checked(["send-keys", "-t", session, "Enter"], timeout=5)
+    if not ok:
+        return False, "typed but could not press Enter: " + detail
+    return True, ""
+
+
 async def api_chat_send(request: Request) -> JSONResponse:
     """Inject a message into the tmux session. Response comes via /api/chat/stream or history."""
     if not check_auth(request):
@@ -1073,22 +1161,36 @@ async def api_chat_send(request: Request) -> JSONResponse:
 
     session = get_tmux_session()
     try:
-        # Leading newline clears any partial input in buffer
-        # All subprocess calls use async wrapper to avoid blocking the event loop
-        r = await _run_subprocess_async(["tmux", "send-keys", "-t", session, "-l", f"\n{tagged}"], check=True)
-        if r is None:
-            return JSONResponse({"error": "tmux send-keys timed out"}, status_code=500)
-        await _run_subprocess_async(["tmux", "send-keys", "-t", session, "Enter"], check=True)
-        # 5x Enter retries (matches Telegram bridge pattern) — ensures Claude
-        # processes the message even if busy with tool calls or generation
-        async def _retry_enters():
-            for _ in range(5):
-                await asyncio.sleep(0.5)
-                await _run_subprocess_async(["tmux", "send-keys", "-t", session, "Enter"])
-        asyncio.ensure_future(_retry_enters())
-        return JSONResponse({"status": "sent", "timestamp": int(time.time())})
-    except Exception as e:
-        return JSONResponse({"error": f"tmux error: {e}"}, status_code=500)
+        # Ticket 4934: long text goes through a tmux paste buffer (see _tmux_type_text);
+        # a failure is reported to the owner in the chat, never swallowed.
+        delivered, detail = await _deliver_owner_chat_text(session, tagged)
+    except Exception as e:  # defensive: the helpers do not raise
+        delivered, detail = False, f"tmux error: {e}"
+    if not delivered:
+        print(f"[portal] chat send NOT delivered (len={len(message)}): {detail}")
+        notice = _save_portal_message(
+            "\u26a0\ufe0f Your last message (%d characters) was not delivered to your AI, so it has not "
+            "seen it. Please send it again. If it is very long, send it in two or three parts or "
+            "attach it as a file." % len(message),
+            role="assistant",
+        )
+        try:
+            if _chat_ws_clients and notice:
+                asyncio.ensure_future(_push_message_to_clients(notice))
+        except Exception:
+            pass
+        return JSONResponse(
+            {"error": "message not delivered to the AI", "delivered": False, "detail": detail},
+            status_code=500,
+        )
+    # 5x Enter retries (matches Telegram bridge pattern) — ensures Claude
+    # processes the message even if busy with tool calls or generation
+    async def _retry_enters():
+        for _ in range(5):
+            await asyncio.sleep(0.5)
+            await _run_subprocess_async(["tmux", "send-keys", "-t", session, "Enter"])
+    asyncio.ensure_future(_retry_enters())
+    return JSONResponse({"status": "sent", "delivered": True, "timestamp": int(time.time())})
 
 
 async def api_notify(request: Request) -> JSONResponse:
@@ -1683,9 +1785,10 @@ async def api_inject_pane(request: Request) -> JSONResponse:
     if not pane_id or not message:
         return JSONResponse({"error": "pane_id and message required"}, status_code=400)
     try:
-        r = await _run_subprocess_async(["tmux", "send-keys", "-t", pane_id, "-l", message], check=True)
-        if r is None:
-            return JSONResponse({"error": "tmux send-keys timed out"}, status_code=500)
+        ok, detail = await _tmux_type_text(pane_id, message)   # any length (ticket 4934)
+        if not ok:
+            return JSONResponse({"error": "tmux send-keys failed", "delivered": False, "detail": detail},
+                                status_code=500)
         await _run_subprocess_async(["tmux", "send-keys", "-t", pane_id, "Enter"], check=True)
         return JSONResponse({"status": "sent"})
     except Exception as e:
@@ -2752,10 +2855,9 @@ async def _scheduled_task_checker() -> None:
                     msg = task["message"]
                     try:
                         # Inject message into tmux — use async subprocess to avoid blocking event loop
-                        await _run_subprocess_async(
-                            ["tmux", "send-keys", "-t", session, "-l", f"\n{msg}"],
-                            timeout=5, check=True,
-                        )
+                        ok, detail = await _tmux_type_text(session, msg, leading_newline=True)  # any length (4934)
+                        if not ok:
+                            raise RuntimeError(detail)
                         await _run_subprocess_async(
                             ["tmux", "send-keys", "-t", session, "Enter"],
                             timeout=5,
