@@ -72,6 +72,14 @@ def portal(tmp_path_factory):
     return sys.modules.get("portal_server") or importlib.import_module("portal_server")
 
 
+def _aim(monkeypatch, portal, session):
+    """Point the portal's pane lookup at `session`. Older portal shapes look the pane up with
+    _find_primary_pane() (SESSION:0.0); newer ones call get_tmux_session() directly."""
+    monkeypatch.setattr(portal, "get_tmux_session", lambda: session)
+    if hasattr(portal, "_find_primary_pane"):
+        monkeypatch.setattr(portal, "_find_primary_pane", lambda: session)
+
+
 @pytest.fixture()
 def pane(tmp_path, monkeypatch, portal):
     """A private tmux server whose pane records what it is typed. Yields (session, outfile)."""
@@ -102,7 +110,7 @@ def pane(tmp_path, monkeypatch, portal):
         else:
             raise RuntimeError("test pane never became ready")
         time.sleep(0.2)  # let tmux see the bracketed-paste request
-        monkeypatch.setattr(portal, "get_tmux_session", lambda: session)
+        _aim(monkeypatch, portal, session)
         monkeypatch.setattr(portal, "check_auth", lambda request: True)
         # The chat log lives next to portal_server.py by default: point it at a temp file.
         monkeypatch.setattr(portal, "PORTAL_CHAT_LOG", tmp_path / "portal-chat.jsonl")
@@ -181,7 +189,7 @@ def test_message_of_any_size_reaches_the_pane_once(portal, pane, n_chars):
 
 def test_failed_delivery_is_visible_to_the_owner(portal, pane, monkeypatch):
     session, out = pane
-    monkeypatch.setattr(portal, "get_tmux_session", lambda: "no-such-session-4934")
+    _aim(monkeypatch, portal, "no-such-session-4934")
     msg = _make_message(40000)
     status, body = _send(portal, msg, settle=1.0)
     assert status != 200
