@@ -1108,7 +1108,9 @@ async def _tmux_run_checked(args, input_bytes=None, timeout=10):
 # ---------------------------------------------------------------------------
 _DIALOG_BOX_RE = re.compile(r"Enter to select", re.I)
 _DIALOG_Q_RE = re.compile(r"Do you want to (?:proceed|make this edit|create|allow|overwrite|delete|run)", re.I)
-_DIALOG_OPT_RE = re.compile(r"^\s*[❯>]?\s*1\.\s+Yes", re.I)
+_DIALOG_OPT_RE = re.compile(r"^\s*[│┃║|]?\s*[❯>]?\s*1\.\s+Yes", re.I)    # also when the dialog is drawn inside a border (ticket 5003)
+# An empty input prompt below the question means the dialog is over and the old text is only scrollback (ticket 5003).
+_DIALOG_IDLE_RE = re.compile(r"^[\s│┃║|]*[❯>][\s│┃║|]*$")
 # AskUserQuestion's last screen ("Review your answers ... Submit answers / Cancel"): flux-susan, ticket 5000.
 _DIALOG_REVIEW_RE = re.compile(r"Review your answers", re.I)
 _DIALOG_SUBMIT_RE = re.compile(r"Submit answers", re.I)
@@ -1130,7 +1132,10 @@ def _screen_has_dialog(raw: str, own_text: str = "") -> bool:
         return True
     if any(_DIALOG_REVIEW_RE.search(l) for l in lines) and any(_DIALOG_SUBMIT_RE.search(l) for l in lines):
         return True
-    return bool(any(_DIALOG_Q_RE.search(l) for l in lines) and any(_DIALOG_OPT_RE.match(l) for l in lines))
+    q_at = [i for i, l in enumerate(lines) if _DIALOG_Q_RE.search(l)]
+    if not q_at or any(_DIALOG_IDLE_RE.match(l) for l in lines[q_at[-1] + 1:]):
+        return False
+    return any(_DIALOG_OPT_RE.match(l) for l in lines)
 
 
 async def _pane_dialog_open(target: str, own_text: str = "") -> bool:

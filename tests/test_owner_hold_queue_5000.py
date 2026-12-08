@@ -39,6 +39,7 @@ pytestmark = pytest.mark.skipif(TMUX is None, reason="tmux not installed")
 
 # Modes (read from a file every 0.1 s, so a test can close or open the box while the portal runs):
 #   askq    the AskUserQuestion box ("Enter to select"), askq_review the last screen of it, perm the permission box,
+#   perm_subagent (ticket 5003) a sub-agent's "Dangerous rm operation" permission dialog with an 8-line agent panel under it,
 #   composer the input box, usage the input box plus the usage-limit banner.
 PANE = textwrap.dedent(
     """
@@ -60,6 +61,11 @@ PANE = textwrap.dedent(
         elif mode == "askq_review":
             s += (" Review your answers\\r\\n\\r\\n  Reuse HIPAA key -> Reuse HIPAA key\\r\\n  Use live Supabase -> Use live Supabase\\r\\n\\r\\n"
                   " Ready to submit your answers?\\r\\n \\u276f 1. Submit answers\\r\\n   2. Cancel\\r\\n")
+        elif mode == "perm_subagent":
+            s += (" fb-eval needs permission\\r\\n\\r\\n Bash command\\r\\n\\r\\n   rm -f ../evapng/*\\r\\n   Remove evaluation png files\\r\\n\\r\\n"
+                  " Dangerous rm operation not ruled out - the shell may read this command differently than it was parsed\\r\\n"
+                  " Do you want to proceed?\\r\\n \\u276f 1. Yes\\r\\n   2. No\\r\\n\\r\\n Esc to cancel \\u00b7 Tab to amend\\r\\n\\r\\n"
+                  + "".join("  \\u25cb fb-agent-%d  running\\r\\n" % i for i in range(8)))
         elif mode == "perm":
             s += (" Bash command\\r\\n   python3 fetch.py\\r\\n\\r\\n Do you want to proceed?\\r\\n \\u276f 1. Yes\\r\\n   2. No\\r\\n")
         else:
@@ -341,3 +347,61 @@ def test_screen_reader_knows_the_boxes_and_not_ordinary_screens(portal):
     # the owner's own text that quotes the words is not a box
     own = "[portal] he said: Review your answers\nSubmit answers"
     assert not portal._screen_has_dialog("│ > " + own.replace("\n", "\n│   ") + "\n" + box, own)
+
+
+# ---- ticket 5003: a SUB-AGENT's permission dialog (flux-susan 2026-12-08 17:41:17Z; an owner message beginning "1" was typed into
+# fb-eval's "Dangerous rm operation ... Do you want to proceed? 1. Yes / 2. No" and most likely answered Yes) -----------------------
+_RULE = "\u2500" * 60
+_IDLE = "\n".join([_RULE, "\u276f ", _RULE, "  ? for shortcuts"])
+_MAIN = (" Bash command\n\n   rm -f ../evapng/*\n   Remove evaluation png files\n\n"
+         " Dangerous rm operation not ruled out - the shell may read this command differently than it was parsed\n"
+         " Do you want to proceed?\n \u276f 1. Yes\n   2. No\n\n Esc to cancel \u00b7 Tab to amend\n")
+_EARLIER = "\u25cf earlier output line\n" * 12
+_PANEL = "\n".join("  \u25cb fb-agent-%d  running" % i for i in range(8)) + "\n"
+
+
+def _boxed(text):
+    return "\n".join(("\u2502 " + ln) if ln.strip() else "\u2502" for ln in text.splitlines()) + "\n"
+
+
+@pytest.mark.parametrize("name,screen", [
+    ("main-session dialog (arsenal-art verbatim)", _EARLIER + _MAIN),
+    ("sub-agent header above", _EARLIER + "  fb-eval needs permission\n" + _MAIN),
+    ("agent panel of 8 lines below", _EARLIER + _MAIN + "\n" + _PANEL),
+    ("agent panel below, no Esc footer", _EARLIER + _MAIN.replace(" Esc to cancel \u00b7 Tab to amend\n", "") + "\n" + _PANEL),
+    ("dialog drawn inside a border", _EARLIER + _boxed(_MAIN) + _PANEL),
+    ("option 2 is 'don't ask again'", _EARLIER + _MAIN.replace("   2. No", "   2. Yes, and don't ask again for rm commands\n   3. No") + _PANEL),
+])
+def test_reader_sees_the_subagent_permission_dialog(portal, name, screen):
+    assert portal._screen_has_dialog(screen) is True, name
+
+
+@pytest.mark.parametrize("name,screen", [
+    ("idle input box", _EARLIER + _IDLE),
+    ("old dialog in scrollback above an idle input box", _MAIN + "\u25cf Done.\n" * 10 + _IDLE),
+    ("old dialog above an idle input box and a status panel", _MAIN + "\u25cf Done.\n" * 3 + _IDLE + "\n" + _PANEL),
+])
+def test_reader_ignores_a_finished_dialog(portal, name, screen):
+    assert portal._screen_has_dialog(screen) is False, name
+
+
+def test_messages_that_look_like_an_answer_are_held_at_a_subagent_dialog_then_delivered_once_in_order(portal, make_pane):
+    mode_file, out = make_pane("perm_subagent")
+    msgs = ["1. use the second approach MARK-S1", "y", "Yes"]
+    for m in msgs:
+        status, body = _send(portal, m, settle=0.1)
+        assert status == 202 and body.get("queued") is True and body.get("delivered") is False, (m, status, body)
+    assert _bytes(out) == b"", f"portal typed into the sub-agent dialog: {_bytes(out)!r}"      # no digit, no letter, no Enter
+    held = _hold(portal)
+    assert len(held) == 3 and all(m in h["text"] for m, h in zip(msgs, held)), held
+    for _ in range(3):                                   # the dialog stays open: still nothing typed
+        assert _drain(portal, settle=0.2) == 0 and _bytes(out) == b""
+    mode_file.write_text("composer")                     # the dialog is answered
+    time.sleep(0.4)
+    for _ in range(4):
+        _drain(portal, settle=0.4)
+    got = _bytes(out).decode("utf-8", "replace")
+    import re
+    lines = [ln.strip("\r") for ln in got.split("\n") if ln.strip("\r")]
+    assert [re.sub(r"^\[[^\]]+\] ", "", ln) for ln in lines] == msgs, lines          # each once, in the order sent, none typed twice
+    assert _hold(portal) == []
