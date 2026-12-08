@@ -72,6 +72,12 @@ def portal(tmp_path_factory):
     return sys.modules.get("portal_server") or importlib.import_module("portal_server")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_owner_hold(tmp_path, monkeypatch, portal):
+    """The owner-message hold file (ticket 5000) lives in the portal folder; a test must never read or leave one there."""
+    monkeypatch.setattr(portal, "_OWNER_HOLD_FILE", tmp_path / "portal-owner-hold.json", raising=False)
+
+
 def _aim(monkeypatch, portal, session):
     """Point the portal's pane lookup at `session`. Older portal shapes look the pane up with
     _find_primary_pane() (SESSION:0.0); newer ones call get_tmux_session() directly."""

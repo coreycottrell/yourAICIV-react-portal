@@ -92,6 +92,12 @@ def portal(tmp_path_factory):
     return sys.modules.get("portal_server") or importlib.import_module("portal_server")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_owner_hold(tmp_path, monkeypatch, portal):
+    """The owner-message hold file (ticket 5000) lives in the portal folder; a test must never read or leave one there."""
+    monkeypatch.setattr(portal, "_OWNER_HOLD_FILE", tmp_path / "portal-owner-hold.json", raising=False)
+
+
 def _start(tmp_path, monkeypatch, portal, mode):
     sock = "dlg-" + uuid.uuid4().hex[:10]
     shim_dir = tmp_path / "bin"
@@ -180,12 +186,13 @@ def test_dialog_open_nothing_typed_no_enter_and_owner_told(portal, make_pane):
     status, body = _send(portal, "okay where is it at? send me the link")
     got = _bytes(out)
     assert got == b"", f"portal typed into a permission dialog: {got!r}"        # no text, no LF, no Enter
-    assert status == 409, (status, body)
-    assert body.get("delivered") is False and body.get("reason") == "dialog_open", body
+    # Ticket 5000 supersedes the old 409 refusal: the message is HELD (saved, typed after the box is gone), not dropped.
+    assert status == 202, (status, body)
+    assert body.get("delivered") is False and body.get("queued") is True and body.get("reason") == "question_open", body
     notices = [m for m in _chat_log(portal) if m.get("role") == "assistant"]
     assert notices, "owner got no notice in the chat"
     low = notices[-1]["text"].lower()
-    assert "not" in low and ("approval" in low or "permission" in low), notices[-1]["text"]
+    assert "saved your message" in low and "question" in low, notices[-1]["text"]
 
 
 def test_idle_input_box_delivers_once_and_submits(portal, make_pane):

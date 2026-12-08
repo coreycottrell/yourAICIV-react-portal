@@ -27,3 +27,4 @@ portal_uploads/
 agentmail.db
 .env.local
 react-portal/.env.local
+portal-owner-hold.json*

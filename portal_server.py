@@ -1109,6 +1109,9 @@ async def _tmux_run_checked(args, input_bytes=None, timeout=10):
 _DIALOG_BOX_RE = re.compile(r"Enter to select", re.I)
 _DIALOG_Q_RE = re.compile(r"Do you want to (?:proceed|make this edit|create|allow|overwrite|delete|run)", re.I)
 _DIALOG_OPT_RE = re.compile(r"^\s*[❯>]?\s*1\.\s+Yes", re.I)
+# AskUserQuestion's last screen ("Review your answers ... Submit answers / Cancel"): flux-susan, ticket 5000.
+_DIALOG_REVIEW_RE = re.compile(r"Review your answers", re.I)
+_DIALOG_SUBMIT_RE = re.compile(r"Submit answers", re.I)
 
 
 def _screen_has_dialog(raw: str, own_text: str = "") -> bool:
@@ -1124,6 +1127,8 @@ def _screen_has_dialog(raw: str, own_text: str = "") -> bool:
     lines = [l.rstrip() for l in str(raw).splitlines()
              if l.strip() and not (len(bare(l)) >= 3 and bare(l) in own_blob)][-30:]
     if any(_DIALOG_BOX_RE.search(l) for l in lines):
+        return True
+    if any(_DIALOG_REVIEW_RE.search(l) for l in lines) and any(_DIALOG_SUBMIT_RE.search(l) for l in lines):
         return True
     return bool(any(_DIALOG_Q_RE.search(l) for l in lines) and any(_DIALOG_OPT_RE.match(l) for l in lines))
 
@@ -1195,6 +1200,177 @@ async def _deliver_owner_chat_text(session: str, text: str):
     return True, ""
 
 
+# ---------------------------------------------------------------------------
+# OWNER-MESSAGE HOLD QUEUE (ticket 5000; same class as 4998 vex-trevor and 4938 arsenal-art)
+#
+# While the AI's own AskUserQuestion / permission box is open, that box owns the keyboard. An owner chat message or an
+# upload notice typed at it is swallowed (it never becomes a user turn) and the Enter can pick the box's default answer
+# (flux-susan: an upload notice was typed 3 s after the box opened and the box was left on "Use live Supabase"). The dialog
+# guard above already types nothing; this block makes the message SURVIVE: it is written to a small file, the owner is told
+# it is waiting, and a background loop types it once, in order, after the box is gone. Nothing is typed into a box, ever.
+# A message already in the hold is never overtaken by a newer one, so order is kept and nothing is delivered twice
+# (one entry is removed only after its own delivery succeeded; one lock covers the send paths and the drain loop).
+# ---------------------------------------------------------------------------
+_OWNER_HOLD_FILE = SCRIPT_DIR / "portal-owner-hold.json"
+_OWNER_HOLD_MAX_ENTRIES = 100
+_OWNER_HOLD_MAX_AGE_S = 24 * 3600          # older than this: the owner is told to resend (never dropped silently)
+_OWNER_HOLD_MAX_ATTEMPTS = 8                # failed (not box) typing attempts before the owner is told to resend
+_OWNER_HOLD_LOOP_S = 4.0
+_owner_hold_locks: dict = {}                # one asyncio.Lock per event loop (the portal has one; tests make several)
+
+
+def _owner_hold_lock() -> "asyncio.Lock":
+    loop = asyncio.get_running_loop()
+    lk = _owner_hold_locks.get(id(loop))
+    if lk is None:
+        _owner_hold_locks.clear()
+        lk = _owner_hold_locks[id(loop)] = asyncio.Lock()
+    return lk
+
+
+def _owner_hold_load() -> list:
+    try:
+        data = json.loads(_OWNER_HOLD_FILE.read_text())
+        return [e for e in data if isinstance(e, dict) and e.get("text")] if isinstance(data, list) else []
+    except FileNotFoundError:
+        return []
+    except Exception as exc:                 # unreadable file: keep a copy, start empty rather than crash chat
+        print(f"[owner-hold] unreadable {_OWNER_HOLD_FILE.name}: {exc}")
+        try:
+            _OWNER_HOLD_FILE.replace(_OWNER_HOLD_FILE.with_suffix(".bad"))
+        except Exception:
+            pass
+        return []
+
+
+def _owner_hold_save(entries: list) -> bool:
+    try:
+        tmp = _OWNER_HOLD_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(entries))
+        tmp.replace(_OWNER_HOLD_FILE)
+        return True
+    except Exception as exc:
+        print(f"[owner-hold] could not write the hold file: {exc}")
+        return False
+
+
+def _owner_hold_add(text: str, kind: str, msg_id=None):
+    """Append one entry. Returns (entry or None when it could not be stored, was_empty)."""
+    entries = _owner_hold_load()
+    was_empty = not entries
+    if len(entries) >= _OWNER_HOLD_MAX_ENTRIES:
+        return None, was_empty
+    entry = {"id": "hold-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)), "kind": kind,
+             "text": text, "msg_id": msg_id, "queued_at": int(time.time()), "attempts": 0}
+    entries.append(entry)
+    if not _owner_hold_save(entries):
+        return None, was_empty
+    return entry, was_empty
+
+
+def _owner_notice(text: str) -> None:
+    """One visible assistant line in the owner's chat (never typed into the pane)."""
+    try:
+        notice = _save_portal_message(text, role="assistant")
+        if _chat_ws_clients and notice:
+            asyncio.ensure_future(_push_message_to_clients(notice))
+    except Exception:
+        pass
+
+
+_OWNER_HOLD_NOTICE = ("⏳ Your AI is waiting on a question on its own screen, and that screen takes no typing until the "
+                      "question is answered. I have saved your message and will pass it on as soon as the screen is free, "
+                      "so there is no need to send it again.")
+
+
+async def _owner_retry_enters(session: str, tagged: str) -> None:
+    """The five blind retry Enters (they make Claude take the message while it is busy), each one only while no box is on screen."""
+    for _ in range(5):
+        await asyncio.sleep(0.5)
+        if await _pane_dialog_open(session, tagged):
+            print("[portal] retry Enters stopped: a question or approval box is on screen")
+            return
+        await _run_subprocess_async(["tmux", "send-keys", "-t", session, "Enter"])
+
+
+async def _owner_send_or_hold(session: str, text: str, kind: str, msg_id=None):
+    """The ONE way an owner message reaches the pane. Returns (state, detail):
+    "delivered" (typed once, Enter pressed), "held" (stored, will be typed after the box is gone) or "failed" (not typed, not held)."""
+    async with _owner_hold_lock():
+        behind = bool(_owner_hold_load())            # something is already waiting: stay behind it, keep the order
+        if not behind:
+            ok, detail = await _deliver_owner_chat_text(session, text)
+            if ok:
+                return "delivered", ""
+            if detail != "dialog_open":
+                return "failed", detail
+        entry, _was_empty = _owner_hold_add(text, kind, msg_id)
+    if not entry:
+        return "failed", "hold_full_or_unwritable"
+    print(f"[owner-hold] {'behind the hold' if behind else 'box open'}: held {kind} message {entry['id']} ({len(text)} chars)")
+    if kind == "chat":                                # an upload already tells the owner in its own acknowledgement
+        _owner_notice(_OWNER_HOLD_NOTICE)
+    return "held", "behind_hold" if behind else "dialog_open"
+
+
+async def _owner_hold_drain_once() -> int:
+    """Type the held messages, oldest first, while no box is on screen. Returns how many were delivered."""
+    delivered = 0
+    async with _owner_hold_lock():
+        entries = _owner_hold_load()
+        if not entries:
+            return 0
+        now = int(time.time())
+        while entries:
+            e = entries[0]
+            if now - int(e.get("queued_at", now)) > _OWNER_HOLD_MAX_AGE_S:
+                entries.pop(0)
+                _owner_hold_save(entries)
+                _owner_notice("⚠️ A message you sent a day ago could not be passed to your AI because its screen "
+                              "stayed on a question. Please send it again.")
+                continue
+            session = get_tmux_session()
+            if not session or await _pane_dialog_open(session):
+                break                                  # still blocked: leave everything queued, in order
+            ok, detail = await _deliver_owner_chat_text(session, e["text"])
+            if ok:
+                entries.pop(0)
+                _owner_hold_save(entries)
+                delivered += 1
+                print(f"[owner-hold] delivered held {e.get('kind')} message {e.get('id')}")
+                asyncio.ensure_future(_owner_retry_enters(session, e["text"]))
+                await asyncio.sleep(1.5)               # let Claude start the turn before the next one
+                continue
+            if detail != "dialog_open":
+                e["attempts"] = int(e.get("attempts", 0)) + 1
+                if e["attempts"] >= _OWNER_HOLD_MAX_ATTEMPTS:
+                    entries.pop(0)
+                    _owner_notice("⚠️ I could not pass one of your saved messages to your AI after several tries. "
+                                  "Please send it again.")
+                _owner_hold_save(entries)
+            break
+    return delivered
+
+
+async def _owner_hold_loop() -> None:
+    while True:
+        await asyncio.sleep(_OWNER_HOLD_LOOP_S)
+        try:
+            await _owner_hold_drain_once()
+        except Exception as exc:                       # one bad pass must not end the loop
+            print(f"[owner-hold] drain error: {exc}")
+
+
+async def api_chat_pending(request: Request) -> JSONResponse:
+    """The owner messages waiting for a free screen (read by the chat page and by Witness's watch). No text is returned."""
+    if not check_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    entries = _owner_hold_load()
+    return JSONResponse({"count": len(entries),
+                         "items": [{"id": e.get("id"), "kind": e.get("kind"), "queued_at": e.get("queued_at"),
+                                    "chars": len(e.get("text", "")), "attempts": e.get("attempts", 0)} for e in entries]})
+
+
 async def api_chat_send(request: Request) -> JSONResponse:
     """Inject a message into the tmux session. Response comes via /api/chat/stream or history."""
     if not check_auth(request):
@@ -1222,42 +1398,23 @@ async def api_chat_send(request: Request) -> JSONResponse:
     try:
         # Ticket 4934: long text goes through a tmux paste buffer (see _tmux_type_text);
         # a failure is reported to the owner in the chat, never swallowed.
-        delivered, detail = await _deliver_owner_chat_text(session, tagged)
+        # Ticket 5000: a question box on screen = the message is HELD and typed after the box is gone, never typed into it.
+        state, detail = await _owner_send_or_hold(session, tagged, "chat")
     except Exception as e:  # defensive: the helpers do not raise
-        delivered, detail = False, f"tmux error: {e}"
-    if not delivered:
+        state, detail = "failed", f"tmux error: {e}"
+    if state == "held":
+        return JSONResponse({"status": "queued", "queued": True, "delivered": False, "reason": "question_open",
+                             "timestamp": int(time.time())}, status_code=202)
+    if state != "delivered":
         print(f"[portal] chat send NOT delivered (len={len(message)}): {detail}")
-        dialog = (detail == "dialog_open")
-        notice = _save_portal_message(
-            ("\u26a0\ufe0f Your last message was not delivered: your AI is waiting on a permission approval on its "
-             "own screen, and that screen takes no typing until it is answered, so your AI has not seen your "
-             "message. Please send it again in a few minutes; support has been told the AI is waiting.") if dialog else (
-            "\u26a0\ufe0f Your last message (%d characters) was not delivered to your AI, so it has not "
-            "seen it. Please send it again. If it is very long, send it in two or three parts or "
-            "attach it as a file." % len(message)),
-            role="assistant",
-        )
-        try:
-            if _chat_ws_clients and notice:
-                asyncio.ensure_future(_push_message_to_clients(notice))
-        except Exception:
-            pass
-        return JSONResponse(
-            {"error": "message not delivered to the AI", "delivered": False, "detail": detail,
-             **({"reason": "dialog_open"} if dialog else {})},
-            status_code=409 if dialog else 500,
-        )
-    # 5x Enter retries (matches Telegram bridge pattern) — ensures Claude
-    # processes the message even if busy with tool calls or generation.
-    # An Enter on an approval dialog selects "1. Yes": stop retrying the moment one is on screen.
-    async def _retry_enters():
-        for _ in range(5):
-            await asyncio.sleep(0.5)
-            if await _pane_dialog_open(session, tagged):
-                print("[portal] retry Enters stopped: an approval dialog is on screen")
-                return
-            await _run_subprocess_async(["tmux", "send-keys", "-t", session, "Enter"])
-    asyncio.ensure_future(_retry_enters())
+        _owner_notice("\u26a0\ufe0f Your last message (%d characters) was not delivered to your AI, so it has not "
+                      "seen it. Please send it again. If it is very long, send it in two or three parts or "
+                      "attach it as a file." % len(message))
+        return JSONResponse({"error": "message not delivered to the AI", "delivered": False, "detail": detail},
+                            status_code=500)
+    # 5x Enter retries (matches Telegram bridge pattern) — ensures Claude processes the message even if busy with
+    # tool calls or generation. An Enter on a box selects its highlighted answer: stop the moment one is on screen.
+    asyncio.ensure_future(_owner_retry_enters(session, tagged))
     return JSONResponse({"status": "sent", "delivered": True, "timestamp": int(time.time())})
 
 
@@ -1445,23 +1602,16 @@ async def api_chat_upload(request: Request) -> JSONResponse:
 
         session = get_tmux_session()
         tmux_ok = False
+        held = False
         try:
-            # Leading newline clears any partial input in buffer — async to avoid blocking event loop
-            await _run_subprocess_async(
-                ["tmux", "send-keys", "-t", session, "-l", f"\n{notification}"],
-                timeout=5, check=True,
-            )
-            await _run_subprocess_async(
-                ["tmux", "send-keys", "-t", session, "Enter"],
-                timeout=5, check=True,
-            )
-            tmux_ok = True
-            # 5x Enter retries — ensures Claude processes even if busy
-            async def _retry_enters():
-                for _ in range(5):
-                    await asyncio.sleep(0.5)
-                    await _run_subprocess_async(["tmux", "send-keys", "-t", session, "Enter"])
-            asyncio.ensure_future(_retry_enters())
+            # Ticket 5000: the notice is typed only while no question / approval box is on screen; otherwise it is HELD
+            # and typed after the box is gone (flux-susan: typed 3 s after the AI's own box opened, it chose the box's defaults).
+            state, _detail = await _owner_send_or_hold(session, notification, "upload", user_entry["id"])
+            tmux_ok = state == "delivered"
+            held = state == "held"
+            if tmux_ok:
+                # 5x Enter retries - ensures Claude processes even if busy (each stops if a box appears)
+                asyncio.ensure_future(_owner_retry_enters(session, notification))
         except Exception:
             pass  # Don't fail the upload if tmux injection fails
 
@@ -1473,6 +1623,8 @@ async def api_chat_upload(request: Request) -> JSONResponse:
             ack_parts.append(f'Instructions noted: "{caption}"')
         if tmux_ok:
             ack_parts.append("Processing...")
+        elif held:
+            ack_parts.append("(your AI is waiting on a question on its own screen; I will pass this file on as soon as it is free)")
         else:
             ack_parts.append("(tmux injection failed — will check docs/from-telegram/ manually)")
         ack_text = " ".join(ack_parts)
@@ -1486,6 +1638,7 @@ async def api_chat_upload(request: Request) -> JSONResponse:
             "copy_path": str(portal_copy_path),
             "size": len(content),
             "ack": ack_text,
+            "queued": held,
             "user_msg_id": user_entry["id"],
             "ack_msg_id": ack_entry["id"],
         })
@@ -3802,6 +3955,7 @@ async def _startup() -> None:
     await _init_agentmail_db()
     asyncio.create_task(_thinking_monitor_loop())
     asyncio.create_task(_trim_portal_log_periodically())
+    asyncio.create_task(_owner_hold_loop())   # ticket 5000: deliver held owner messages once the question box is gone
     # AgentCal daemon replaces old scheduled task checker
     if AGENTCAL_BASE and AGENTCAL_API_KEY and AGENTCAL_CALENDAR_ID:
         asyncio.create_task(_agentcal_event_checker())
@@ -5229,6 +5383,7 @@ routes = [
     Route("/api/release-notes", endpoint=api_release_notes),
     Route("/api/chat/history", endpoint=api_chat_history),
     Route("/api/chat/send", endpoint=api_chat_send, methods=["POST"]),
+    Route("/api/chat/pending", endpoint=api_chat_pending),
     Route("/api/notify", endpoint=api_notify, methods=["POST"]),
     Route("/api/chat/upload", endpoint=api_chat_upload, methods=["POST"]),
     Route("/api/chat/uploads/{filename}", endpoint=api_chat_serve_upload),
