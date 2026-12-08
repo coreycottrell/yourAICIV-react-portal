@@ -2649,6 +2649,37 @@ async def api_claude_auth_status(request: Request) -> JSONResponse:
     return JSONResponse(await _claude_auth_status_payload())
 
 
+_AUTH_SIGNED_OUT_SCREEN_MARKERS = (
+    "run /login", "not logged in", "invalid api key", "oauth token has expired", "token has expired",
+    "authentication_error", "invalid authentication credentials", "please sign in", "session expired", "token revoked",
+)
+
+
+async def _auth_start_refusal_while_authenticated(request: Request, pane):
+    """Ticket 4958: return the 'already signed in' answer when starting sign-in would only kill a healthy, signed-in Claude; else None (go ahead).
+    Refuse only when ALL hold: /api/auth/status says authenticated, Claude runs in the pane, the visible screen is non-empty with no signed-out banner,
+    and the request does not carry {"force_reauth": true}. Any error here means None, the pre-guard behaviour."""
+    try:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict) and body.get("force_reauth") is True:
+            return None
+        st = json.loads((await api_claude_auth_status(request)).body)
+        if not st.get("authenticated"):
+            return None
+        if not await _is_claude_running_async(pane):
+            return None
+        screen = (await _run_subprocess_output(["tmux", "capture-pane", "-t", pane, "-p", "-J"], timeout=5) or "").lower()
+        if not screen.strip() or any(m in screen for m in _AUTH_SIGNED_OUT_SCREEN_MARKERS):
+            return None
+        return {"started": True, "already_authenticated": True, "refused_while_authenticated": True,
+                "message": "Claude is already signed in and running; sign-in was not started."}
+    except Exception:
+        return None
+
+
 async def api_claude_auth_start(request: Request) -> JSONResponse:
     """Start Claude OAuth flow using v2 state machine with screen detection.
 
@@ -2664,6 +2695,9 @@ async def api_claude_auth_start(request: Request) -> JSONResponse:
     global _captured_oauth_url
     _captured_oauth_url = None
     pane = await _find_primary_pane_async()
+    _already = await _auth_start_refusal_while_authenticated(request, pane)
+    if _already is not None:
+        return JSONResponse(_already)
     _save_portal_message(f"Auth flow v2 started — {get_tmux_session()} (pane {pane})", role="assistant")
     try:
         result = await _run_auth_state_machine(pane)
